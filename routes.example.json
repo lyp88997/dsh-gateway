@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "default": "dsh",
+  "routes": [
+    {
+      "host": "dsh.example.com",
+      "target": "127.0.0.1:3080",
+      "auth": "dsh",
+      "ws": true,
+      "timeoutMs": 0,
+      "note": "primary domain"
+    },
+    {
+      "host": "status.example.com",
+      "target": "127.0.0.1:3090",
+      "auth": "gate",
+      "ws": false,
+      "timeoutMs": 30000,
+      "note": "side service, gate cookie required"
+    }
+  ]
+}

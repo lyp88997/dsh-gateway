@@ -1,0 +1,14 @@
+{
+  "name": "dsh-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Single-file Node.js gateway that fronts dsh web: auth gate, multi-host routing, admin console, in-place upgrades.",
+  "license": "MIT",
+  "scripts": {
+    "build": "node -e \"require('fs').copyFileSync('server.js.pre-admin', 'server.js')\" && node build-admin.js server.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5"
+  }
+}

@@ -1,0 +1,17 @@
+# The container root holds runtime state, secrets and build artefacts, so the
+# repository tracks an explicit whitelist instead of blacklisting files.
+*
+!.gitignore
+!LICENSE
+!README.md
+!package.json
+!build-admin.js
+!server.js
+!server.js.pre-admin
+!env.example
+!routes.example.json
+!admin/
+!admin/*.css
+!admin/*.js
+!docs/
+!docs/*.md
