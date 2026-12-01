@@ -61,7 +61,7 @@ DEEPSEEK_API_KEY=sk-...
 LAUNCH_REDIRECT_HOSTS=alt.example.com,another.example.com   # 额外允许的域名
 ```
 
-可选环境变量：`SERVER_PORT`、`KOMARI_TOKEN`、`CF_TUNNEL_TOKEN`（Cloudflare 命名隧道令牌）、`LAUNCH_PAGE_TITLE`（无 Host 时的兜底标题）、`LAUNCH_BUNDLE_TTL_MS`（插件包缓存）、`LAUNCH_SWR_SCALE`、`LAUNCH_SWR_BYTES`。
+可选环境变量：`SERVER_PORT`、`KOMARI_TOKEN`、`CF_TUNNEL_TOKEN`（Cloudflare 命名隧道令牌）、`LAUNCH_PAGE_TITLE`（无 Host 时的兜底标题）、`LAUNCH_SWR_SCALE`、`LAUNCH_SWR_BYTES`。
 
 ## 关键端点
 

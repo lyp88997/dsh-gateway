@@ -773,69 +773,6 @@ function serveMissing() {
   });
 }
 
-// ------------------------------------------------------------- bundle replay cache
-// A page load asks for ~93 plugin bundles and dsh builds each one on demand. That build
-// holds the single JS thread for 20-30s, so every other RPC queues behind it and the
-// browser looks "reconnecting". Replaying the exact same URL for a short while removes
-// the repeated work. It deliberately does NOT rewrite the rev in the page: pinning revs
-// once made every bundle 404 and broke the whole app. A changed rev is just a miss.
-const BUNDLE_TTL = Number(process.env.LAUNCH_BUNDLE_TTL_MS || 60000);
-const BUNDLE_MAX_BYTES = 24 * 1024 * 1024;
-const BUNDLE_POOL_BYTES = 160 * 1024 * 1024;
-const BUNDLE_MAX_ENTRIES = 64;
-const bundleCache = new Map();
-let bundlePool = 0;
-
-function aeClass(req) {
-  const ae = String(req.headers['accept-encoding'] || '');
-  if (/\bbr\b/.test(ae)) return 'br';
-  if (/\bgzip\b/.test(ae)) return 'gzip';
-  return 'identity';
-}
-
-function bundleCacheKey(req) {
-  if (req.method !== 'GET' || req.headers.range) return '';
-  const raw = String(req.url || '');
-  if (raw.indexOf('/plugins/??') !== 0) return '';
-  return raw + '|' + aeClass(req);
-}
-
-function bundleCacheGet(key) {
-  const e = bundleCache.get(key);
-  if (!e) return null;
-  if (Date.now() - e.at > BUNDLE_TTL) {
-    bundleCache.delete(key);
-    bundlePool -= e.body.length;
-    return null;
-  }
-  bundleCache.delete(key);
-  bundleCache.set(key, e);
-  return e;
-}
-
-function bundleCacheSet(key, status, headers, body) {
-  if (status !== 200 || !body.length || body.length > BUNDLE_MAX_BYTES) return;
-  const old = bundleCache.get(key);
-  if (old) bundlePool -= old.body.length;
-  const h = {};
-  for (const k of ['content-type', 'content-encoding', 'cache-control', 'etag', 'vary', 'last-modified']) {
-    if (headers[k] !== undefined) h[k] = headers[k];
-  }
-  bundleCache.set(key, { at: Date.now(), status: status, headers: h, body: body });
-  bundlePool += body.length;
-  while (bundlePool > BUNDLE_POOL_BYTES || bundleCache.size > BUNDLE_MAX_ENTRIES) {
-    const k = bundleCache.keys().next().value;
-    if (k === undefined) break;
-    const e = bundleCache.get(k);
-    bundleCache.delete(k);
-    bundlePool -= e.body.length;
-  }
-}
-
-function bundleCacheStats() {
-  return { entries: bundleCache.size, bytes: bundlePool };
-}
-
 function proxy() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -883,7 +820,7 @@ function proxy() {
     // The document path rewrites plugin revs in place, so it needs plain text from
     // dsh: ask for identity rather than unwrapping a compressed stream.
     const docGet = req.method === 'GET' && String(req.headers.accept || '').indexOf('text/html') >= 0;
-    const forward = (body, cacheKey) => {
+    const forward = (body) => {
     const overrides = body ? { 'content-length': String(body.length) } : {};
     if (docGet) overrides['accept-encoding'] = 'identity';
     const up = http.request({
@@ -917,24 +854,6 @@ function proxy() {
         reqLog([new Date().toISOString(), Date.now() - t0, upMs, rxBytes, ur.statusCode,
           req.method, req.url, normHost(req.headers['x-forwarded-host'] || req.headers.host) || '-'].join(' '));
       });
-      // Bundle responses are the expensive ones, so buffer them and replay the bytes.
-      if (cacheKey) {
-        const bparts = [];
-        let btotal = 0;
-        ur.on('data', (d) => { btotal += d.length; if (btotal <= BUNDLE_MAX_BYTES) bparts.push(d); });
-        ur.on('end', () => {
-          const buf = Buffer.concat(bparts);
-          if (ur.statusCode === 200 && btotal <= BUNDLE_MAX_BYTES && buf.length) {
-            bundleCacheSet(cacheKey, ur.statusCode, h, buf);
-          }
-          delete h['transfer-encoding'];
-          delete h['content-length'];
-          h['content-length'] = String(buf.length);
-          h['x-launcher-cache'] = 'MISS';
-          if (!res.headersSent) { res.writeHead(ur.statusCode || 502, h); res.end(buf); }
-        });
-        return;
-      }
       const htmlDoc = req.method === 'GET' && ur.statusCode === 200 &&
         String(ur.headers['content-type'] || '').indexOf('text/html') === 0;
       if (htmlDoc) {
@@ -977,23 +896,6 @@ function proxy() {
     if (body) up.end(body); else req.pipe(up);
     };
 
-    const bundleKey = bundleCacheKey(req);
-    if (bundleKey) {
-      const hit = bundleCacheGet(bundleKey);
-      if (hit) {
-        const hh = Object.assign({}, hit.headers, {
-          'content-length': String(hit.body.length), 'x-launcher-cache': 'HIT',
-        });
-        reqLog([new Date().toISOString(), Date.now() - t0, 0, hit.body.length, hit.status,
-          req.method, req.url,
-          normHost(req.headers['x-forwarded-host'] || req.headers.host) || '-',
-          '(bundle-cache HIT)'].join(' '));
-        res.writeHead(hit.status, hh);
-        res.end(hit.body);
-        return;
-      }
-      return forward(null, bundleKey);
-    }
     forward(null);
   });
 
@@ -1451,7 +1353,6 @@ function psReport(s1, s2, dt) {
     },
     procs: procs.slice(0, 12),
     launcher: { pid: process.pid, dsh: dshChild ? dshChild.pid : null, komari: komariChild ? komariChild.pid : null },
-    bundles: bundleCacheStats(),
   };
 }
 
