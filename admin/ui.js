@@ -4,13 +4,12 @@
   var TABS = [
     { id: 'overview', name: '概览' },
     { id: 'routes', name: '路由' },
-    { id: 'cache', name: '缓存' },
     { id: 'upgrade', name: '升级' },
     { id: 'logs', name: '日志' }
   ];
   var S = {
     tab: (location.hash || '').replace('#', '') || 'overview',
-    state: null, ps: null, swr: null, versions: null, upg: null,
+    state: null, ps: null, versions: null, upg: null,
     logs: { source: 'req', lines: [] },
     logAuto: true, upgSince: 0, upgLines: [], busy: false, boot: null
   };
@@ -107,7 +106,6 @@
     var v = document.getElementById('view');
     if (!v) return;
     if (S.tab === 'routes') renderRoutes(v);
-    else if (S.tab === 'cache') renderCache(v);
     else if (S.tab === 'upgrade') renderUpgrade(v);
     else if (S.tab === 'logs') renderLogs(v);
     else renderOverview(v);
@@ -124,7 +122,6 @@
         'pid ' + ((ps.launcher && ps.launcher.dsh) || st.dshPid || '-') + '，端口 ' + esc(st.dsh || '')],
       ['DSH 版本', esc(st.dshVersion || '-'), '根目录 package.json'],
       ['容器 CPU 上限', esc(ps.cpuMax || '-'), '宿主负载 ' + ((ps.loadavg || []).slice(0, 3).join(' / ') || '-')],
-      ['插件市场缓存', (S.swr ? S.swr.entries + ' 条' : '-'), S.swr ? bytes(S.swr.bytes) + ' / ' + bytes(S.swr.maxBytes) : '']
     ];
     var procs = (ps.procs || []).slice(0, 10).map(function (p) {
       return '<tr><td class="mono">' + esc(p.pid) + '</td><td class="mono">' + (Number(p.pct) || 0).toFixed(1) + '%</td>' +
@@ -202,32 +199,6 @@
     var n = document.getElementById('rmsg');
     if (n) { n.textContent = msg; n.style.color = bad ? 'var(--bad)' : 'var(--dim)'; }
     else toast(msg, bad ? 'bad' : '');
-  }
-
-  // ---------------------------------------------------------------- cache
-  function renderCache(v) {
-    var c = S.swr || {};
-    var s = c.stats || {};
-    if (!c.enabled && c.enabled !== undefined) {
-      v.innerHTML = '<div class="card"><h2>插件市场缓存</h2><p class="hint">缓存已关闭（/.env 中 LAUNCH_SWR=0）。</p></div>';
-      return;
-    }
-    var items = (c.items || []).map(function (it) {
-      return '<tr><td class="mono">' + esc(it.key) + '</td><td class="mono">' + bytes(it.size) + '</td>' +
-        '<td class="mono">' + ago(it.ageSec) + '前</td></tr>';
-    }).join('');
-    v.innerHTML =
-      '<div class="grid g4">' +
-      ['命中 ' + (s.hit || 0), '过期回旧 ' + (s.stale || 0), '冷填 ' + (s.miss || 0), '后台刷新 ' + (s.refresh || 0)].map(function (t) {
-        return '<div class="card stat"><div class="k">' + t.split(' ')[0] + '</div><div class="v">' + t.split(' ')[1] + '</div></div>';
-      }).join('') + '</div>' +
-      '<div class="card sec"><h2>缓存条目</h2>' +
-      '<p class="hint">' + bytes(c.bytes || 0) + ' / ' + bytes(c.maxBytes || 0) + '，共 ' + (c.entries || 0) + ' 条。安装或启用插件会自动清空。</p>' +
-      '<div class="tbl-wrap"><table><thead><tr><th>键</th><th>大小</th><th>写入</th></tr></thead><tbody>' +
-      (items || '<tr><td colspan="3" class="empty">还没有缓存条目</td></tr>') + '</tbody></table></div>' +
-      '<div class="row" style="margin-top:14px"><button class="sm" data-act="refresh">刷新</button>' +
-      '<button class="sm danger" data-act="clearswr">清空缓存</button>' +
-      '<span class="hint" style="margin:0">失败 ' + (s.fail || 0) + ' 次 · 清空 ' + (s.clears || 0) + ' 次</span></div></div>';
   }
 
   // ---------------------------------------------------------------- upgrade
@@ -316,7 +287,6 @@
     });
   }
   function loadPs() { return getJson('/__admin/ps').then(function (r) { if (r.body) S.ps = r.body; }).catch(function () {}); }
-  function loadSwr() { return getJson('/__admin/swr').then(function (r) { if (r.body) S.swr = r.body; }).catch(function () {}); }
   function loadVersions() {
     return getJson('/__admin/versions').then(function (r) { if (r.body) S.versions = r.body; }).catch(function () { S.versions = { error: '读取失败' }; });
   }
@@ -427,14 +397,13 @@
         layout();
         if (S.tab === 'logs') loadLogs();
         if (S.tab === 'upgrade') { if (!S.versions) loadVersions().then(render); else render(); loadUpgrade(); }
-        if (S.tab === 'cache') loadSwr().then(render);
         return;
       }
       if (!t) return;
       var act = t.getAttribute('data-act');
       if (act === 'restart') return doRestart();
       if (act === 'refresh') {
-        Promise.all([loadState(), loadPs(), loadSwr(), boot()]).then(render);
+        Promise.all([loadState(), loadPs(), boot()]).then(render);
         return;
       }
       if (act === 'addrow') {
@@ -482,12 +451,6 @@
         });
         return;
       }
-      if (act === 'clearswr') {
-        modal('清空插件市场缓存', '<p>下一次打开插件市场会让 dsh 重新计算一次（约 30 秒）。</p>', '清空', function () {
-          postJson('/__admin/swr/clear').then(function () { loadSwr().then(render); toast('已清空', 'ok'); });
-        }, true);
-        return;
-      }
       if (act === 'reloadVersions') { S.versions = null; loadVersions().then(render); return; }
       if (act === 'upgrade') return doUpgrade();
       if (act === 'pick') {
@@ -512,7 +475,7 @@
         render();
       });
     });
-    Promise.all([loadPs(), loadSwr()]).then(render);
+    loadPs().then(render);
     setInterval(function () {
       boot().then(function () {
         var n = document.getElementById('statuspill');

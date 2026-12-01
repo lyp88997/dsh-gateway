@@ -58,9 +58,19 @@ ins('get-endpoints', '  if (req.method !== \'POST\') {', read('ep-get.js'));
 ins('post-endpoints', '  if (url.pathname === \'/__admin/save\') {', read('ep-post.js'));
 
 // 7. the console needs version/readiness in one round trip.
-const stateOld = ['    swr: swrReport(),', '  };', '}'].join(NL);
+const stateOld = [
+  '    routes: routesState.list.map((r) => ({',
+  "      host: r.host, target: '127.0.0.1:' + r.target.port, auth: r.auth,",
+  '      ws: r.ws, timeoutMs: r.timeoutMs, note: r.note,',
+  '    })),',
+  '  };',
+  '}',
+].join(NL);
 const stateNew = [
-  '    swr: swrReport(),',
+  '    routes: routesState.list.map((r) => ({',
+  "      host: r.host, target: '127.0.0.1:' + r.target.port, auth: r.auth,",
+  '      ws: r.ws, timeoutMs: r.timeoutMs, note: r.note,',
+  '    })),',
   '    dshVersion: currentDshVersion(),',
   '    launcherPid: process.pid,',
   '    dshPid: dshChild ? dshChild.pid : 0,',

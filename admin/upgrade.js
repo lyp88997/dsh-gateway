@@ -179,7 +179,6 @@ function startAndWait(cb) {
 function runUpgrade(target) {
   upgradeState = { phase: 'preparing', from: currentDshVersion(), to: target, error: '',
     startedAt: Date.now(), endedAt: 0, lines: [] };
-  swrClear('upgrade');
   upgLog('upgrade ' + upgradeState.from + ' -> ' + target);
   upgradeMode = true;
   try {

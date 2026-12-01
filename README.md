@@ -11,9 +11,8 @@
 | **入口鉴权** | PoW（16 bit）+ TOTP + 访问密码，三次校验换 12 小时 `dsh-gate` cookie；`/?token=` 兑换 DSH 自己的 `dsh-auth-*` cookie。 |
 | **会话自愈** | dsh 重启会轮换 token，旧 cookie 立刻失效。文档类请求遇到上游 401 时，网关清掉死 cookie 并 303 回登录页，而不是让浏览器停在一个所有 RPC 都 401 的外壳上。 |
 | **多域名分流** | `routes.json` 里一条记录一个域名：后端地址、鉴权级别（dsh / gate / none）、是否转发 WebSocket。改文件即生效，按 mtime 热加载，坏表整份拒绝并保留旧表。 |
-| **控制台** | `/__admin`：概览、路由、缓存、升级、日志五个标签页，含进程采样与一键重启 dsh。 |
+| **控制台** | `/__admin`：概览、路由、升级、日志四个标签页，含进程采样与一键重启 dsh。 |
 | **在线升级** | 控制台可把 `@deepseek-ai/dsh` 升到指定版本：停进程、装包、校验 `--version` 与 `--dump-config`、重启、等 token，全程有阶段与日志。 |
-| **SWR 慢缓存** | dsh 单线程，页面挂载时几十个只读 RPC 会排队 3–18 秒。网关对只读调用做 stale-while-revalidate（分组失效、落盘、去重刷新），把重复等待收敛成一次上游调用。 |
 | **可观测** | `req.log`（每次请求耗时/首字节/字节数/缓存命中）、`dsh.log` 轮转、`routes-audit.log` 变更审计。 |
 | **探针托管** | 容器没有 systemd，komari agent 由启动器拉管并退避重启。 |
 
@@ -62,7 +61,7 @@ DEEPSEEK_API_KEY=sk-...
 LAUNCH_REDIRECT_HOSTS=alt.example.com,another.example.com   # 额外允许的域名
 ```
 
-可选环境变量：`SERVER_PORT`、`KOMARI_TOKEN`、`LAUNCH_PAGE_TITLE`（无 Host 时的兜底标题）、`LAUNCH_BUNDLE_TTL_MS`（插件包缓存）、`LAUNCH_SWR=0`（关缓存）、`LAUNCH_SWR_SCALE`、`LAUNCH_SWR_BYTES`。
+可选环境变量：`SERVER_PORT`、`KOMARI_TOKEN`、`CF_TUNNEL_TOKEN`（Cloudflare 命名隧道令牌）、`LAUNCH_PAGE_TITLE`（无 Host 时的兜底标题）、`LAUNCH_BUNDLE_TTL_MS`（插件包缓存）、`LAUNCH_SWR_SCALE`、`LAUNCH_SWR_BYTES`。
 
 ## 关键端点
 

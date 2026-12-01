@@ -836,311 +836,6 @@ function bundleCacheStats() {
   return { entries: bundleCache.size, bytes: bundlePool };
 }
 
-/* ---- stale-while-revalidate cache for the market's expensive reads ----------------
-   Opening the plugin market makes dsh recompute listBundles (1.0 MB), listPlugins
-   (0.6 MB) and pluginInventory/list (1.5 MB) from scratch, plus a 17 MB registry pull;
-   all of it runs on dsh's single thread, so the tab stalls and CPU pins at the cgroup
-   cap. Those reads are pure: answer from cache, refresh in the background, and drop the
-   whole table the instant a plugin is installed / enabled / upgraded. Plugin bundle URLs
-   carry a content rev, so they are self-invalidating and need no eviction logic here. */
-
-const SWR_ENABLED = process.env.LAUNCH_SWR !== '0';
-const SWR_SCALE = Number(process.env.LAUNCH_SWR_SCALE || 1) || 1;
-const SWR_MAX_BYTES = Number(process.env.LAUNCH_SWR_BYTES || 96 * 1024 * 1024);
-const SWR_MAX_ENTRIES = 128;
-const SWR_MAX_BODY = 32 * 1024 * 1024;
-const SWR_DIR = path.join(ROOT, '.swr');
-// group decides what a write invalidates: 'plugin' listings, 'live' sidebar/telemetry
-// reads, 'route' market documents (the 17 MB catalog must survive a plugin install).
-function swrPolicy(group, fresh, stale, extra) {
-  const o = { group: group, fresh: fresh, stale: stale };
-  if (extra) for (const k of Object.keys(extra)) o[k] = extra[k];
-  return o;
-}
-
-const SWR_POLICY = {
-  'pluginManager/listBundles': swrPolicy('plugin', 5 * 60e3, 60 * 60e3),
-  'pluginManager/listPlugins': swrPolicy('plugin', 5 * 60e3, 60 * 60e3),
-  'pluginInventory/list': swrPolicy('plugin', 5 * 60e3, 60 * 60e3),
-  'pluginManager/listVersions': swrPolicy('plugin', 5 * 60e3, 30 * 60e3),
-  '/dsh-market/installed': swrPolicy('plugin', 30e3, 5 * 60e3),
-  '/dsh-market/updates': swrPolicy('plugin', 60e3, 10 * 60e3),
-  '/dsh-market/registry': swrPolicy('route', 30 * 60e3, 24 * 60 * 60e3, { disk: true }),
-  '/dsh-market/sidebar-entry': swrPolicy('live', 60e3, 10 * 60e3),
-};
-
-// Every page mount fires these read-only RPCs, and each one waits behind the previous
-// on dsh's single thread (measured 3-18 s apiece; costMeter/getTurnCost alone ran 22x
-// in one minute). A 30 s fresh window plus a long stale window turns that storm into
-// one upstream call per method, while the UI still refreshes itself in the background.
-const SWR_LIVE = [
-  'settings/describe', 'agentPresets/list', 'credentials/describe',
-  'web/listProviders', 'llm/listProviders', 'llm/listConfigurableProviders',
-  'commands/list', 'permissionPresets/catalog', 'schedule/catalog', 'skills/list',
-  'dshMnemon/settings', 'dshMnemon/read',
-  'dynamicCordisRunner/inventory', 'dynamicCordisRunner/syncInspectManifest',
-  'pluginMarket/overview', 'dshMarket/overview',
-  'costMeter/getTurnCost', 'costMeter/getSessionCost', 'costMeter/getState',
-  'costMeter/getStateSince', 'costMeter/getLocalState', 'costMeter/getContextIntegration',
-  'costMeter/getSessionTrajectory', 'costMeter/getSessionBilling',
-  'dsh-im/dsh-im-sidebar', 'dsh-im/dsh-im-delivery', 'dsh-im/dsh-im-language',
-  'michengai/dsh-archive-manager/sidebar-entry',
-  'michengai/dsh-archive-manager/sidebar-favorite-star',
-  'session/modelCatalog', 'workspaceRegistry/favoriteSessions', 'present.host',
-];
-for (const m of SWR_LIVE) SWR_POLICY[m] = swrPolicy('live', 30e3, 10 * 60e3);
-// A session list changes under the user's own hand: keep that window short.
-SWR_POLICY['session/list'] = swrPolicy('live', 10e3, 60e3);
-
-// A plugin write also invalidates live reads (the sidebar shows the new entry), but it
-// must not touch the market documents; an ordinary write only touches live reads.
-// Only the last path segment counts, and it must START with a write verb: matching the
-// whole method name would flag reads too ('agentPreSETs/list' once cleared its own cache).
-const SWR_WRITE_VERB = /^(set|save|add|create|delete|remove|rename|update|write|import|move|reset|stop|start|kill|apply|patch|clear|run|exec|abort|cancel|submit|send|install|uninstall|upgrade|rollback|activate|deactivate|enable|disable|toggle|mark|dismiss|remember|forget|register|upload)/i;
-const SWR_WRITE_PLUGIN = /^(install|uninstall|upgrade|rollback|activate|deactivate)/i;
-function swrWriteVerb(method) {
-  const seg = String(method || '').split('/').pop() || '';
-  const m = SWR_WRITE_VERB.exec(seg);
-  return m ? m[0] : '';
-}
-
-const swrCache = new Map();
-const swrInflight = new Map();
-let swrBytes = 0;
-const swrStats = { hit: 0, stale: 0, miss: 0, refresh: 0, fail: 0, clears: 0, diskHits: 0 };
-
-function swrHash(buf) {
-  let payload;
-  try {
-    const j = JSON.parse(buf.toString('utf8'));
-    payload = j && j.payload !== undefined ? j.payload : j;
-  } catch (e) {
-    payload = buf.toString('utf8');
-  }
-  return crypto.createHash('sha1')
-    .update(typeof payload === 'string' ? payload : JSON.stringify(payload)).digest('hex');
-}
-
-function swrBr(raw) {
-  try {
-    return zlib.brotliCompressSync(raw, { params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: raw.length > 1024 * 1024 ? 4 : 9,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-    } });
-  } catch (e) { return null; }
-}
-
-function swrGz(raw) {
-  try { return zlib.gzipSync(raw, { level: raw.length > 1024 * 1024 ? 6 : 9 }); } catch (e) { return null; }
-}
-
-function swrAccount(e) { return (e.br ? e.br.length : 0) + (e.gz ? e.gz.length : 0) + (e.raw ? e.raw.length : 0); }
-
-function swrDrop(key) {
-  const e = swrCache.get(key);
-  if (!e) return;
-  swrBytes -= swrAccount(e);
-  swrCache.delete(key);
-}
-
-function swrDiskFile(key) { return path.join(SWR_DIR, crypto.createHash('sha1').update(key).digest('hex')); }
-
-function swrDiskWrite(key, e) {
-  try {
-    fs.mkdirSync(SWR_DIR, { recursive: true });
-    const f = swrDiskFile(key);
-    if (e.br) fs.writeFileSync(f + '.br', e.br);
-    fs.writeFileSync(f + '.meta', JSON.stringify({ key: key, at: e.at, status: e.status,
-      ctype: e.headers['content-type'], size: e.size }));
-  } catch (err) { log('swr disk write failed: ' + err.message); }
-}
-
-function swrDiskLoad(key) {
-  const policy = SWR_POLICY[key.split('|')[0]];
-  if (!policy || !policy.disk) return null;
-  try {
-    const f = swrDiskFile(key);
-    const meta = JSON.parse(fs.readFileSync(f + '.meta', 'utf8'));
-    if (!meta || meta.key !== key) return null;
-    if (Date.now() - meta.at > policy.stale * SWR_SCALE) return null;
-    const br = fs.readFileSync(f + '.br');
-    if (!br.length) return null;
-    const e = { key: key, at: meta.at, lastHit: Date.now(), status: meta.status || 200,
-      headers: { 'content-type': meta.ctype || 'application/json' }, size: meta.size || 0,
-      br: br, gz: null, raw: null };
-    swrCache.set(key, e);
-    swrBytes += swrAccount(e);
-    swrStats.diskHits++;
-    return e;
-  } catch (err) { return null; }
-}
-
-function swrStore(key, status, ctype, raw, cookie) {
-  if (!raw || !raw.length || raw.length > SWR_MAX_BODY) return null;
-  const prev = swrCache.get(key);
-  if (prev) swrBytes -= swrAccount(prev);
-  const e = {
-    key: key, at: Date.now(), lastHit: Date.now(), status: status || 200,
-    headers: { 'content-type': ctype || 'application/json' }, size: raw.length,
-    br: swrBr(raw), gz: null, raw: raw.length <= 8 * 1024 * 1024 ? raw : null,
-    cookie: cookie || '',
-  };
-  swrCache.delete(key);
-  swrCache.set(key, e);
-  swrBytes += swrAccount(e);
-  while (swrBytes > SWR_MAX_BYTES || swrCache.size > SWR_MAX_ENTRIES) {
-    const k = swrCache.keys().next().value;
-    if (k === undefined) break;
-    swrDrop(k);
-  }
-  const policy = SWR_POLICY[key.split('|')[0]];
-  if (policy && policy.disk) swrDiskWrite(key, e);
-  return e;
-}
-
-function swrPick(e, aeRaw) {
-  const ae = String(aeRaw || '');
-  if (e.br && /(^|[,\s])br(\s*[,;]|$)/.test(ae)) return { body: e.br, enc: 'br' };
-  if (/(^|[,\s])gzip/.test(ae)) {
-    if (!e.gz) {
-      let src = e.raw;
-      if (!src && e.br) { try { src = zlib.brotliDecompressSync(e.br); } catch (err) { src = null; } }
-      if (src) e.gz = swrGz(src);
-    }
-    if (e.gz) return { body: e.gz, enc: 'gzip' };
-  }
-  if (!e.raw && e.br) { try { e.raw = zlib.brotliDecompressSync(e.br); } catch (err) { e.raw = null; } }
-  return e.raw ? { body: e.raw, enc: '' } : null;
-}
-
-function swrServe(req, res, url, e, how, t0) {
-  const v = swrPick(e, req.headers['accept-encoding']);
-  if (!v) return send(res, 500, 'application/json', JSON.stringify({ ok: false, error: 'cache-variant' }));
-  const h = {
-    'content-type': e.headers['content-type'] || 'application/json',
-    'cache-control': url.pathname === '/dsh-market/registry' ? 'public, max-age=300' : 'no-store',
-    'x-launcher-cache': how,
-    'age': String(Math.floor((Date.now() - e.at) / 1000)),
-    'content-length': String(v.body.length),
-  };
-  if (v.enc) h['content-encoding'] = v.enc;
-  e.lastHit = Date.now();
-  reqLog([new Date().toISOString(), Date.now() - t0, 0, v.body.length, e.status,
-    req.method, req.url, normHost(req.headers['x-forwarded-host'] || req.headers.host) || '-',
-    '(' + how + ')'].join(' '));
-  res.writeHead(e.status || 200, h);
-  res.end(v.body);
-}
-
-// dsh answers RPCs with {"type":"server-response","result":{"ok":true,...}} and serves
-// the market catalog as a bare {"registry":...,"hostVersion":...} document; both
-// envelopes must be recognized. Anything that fails to parse is never cached — that
-// check is also what keeps a half-streamed catalog out of the cache.
-function swrAccept(status, buf, base) {
-  if (status !== 200 || !buf || !buf.length) return false;
-  let j;
-  try { j = JSON.parse(buf.toString('utf8')); } catch (e) { return false; }
-  if (!j || typeof j !== 'object') return false;
-  if (String(base || '').indexOf('/dsh-market/') === 0) return Object.keys(j).length > 0;
-  const r = j.result || j;
-  return !!(r && r.ok === true);
-}
-
-function swrFetch(spec, cb) {
-  const overrides = { 'accept-encoding': 'identity' };
-  if (spec.body) overrides['content-length'] = String(spec.body.length);
-  const up = http.request({
-    host: INNER_HOST, port: INNER_PORT, method: spec.method, path: spec.path,
-    headers: innerHeaders(spec.headers, overrides),
-  }, (ur) => {
-    const parts = [];
-    let total = 0;
-    ur.on('data', (d) => { total += d.length; if (total <= SWR_MAX_BODY) parts.push(d); });
-    ur.on('end', () => cb(null, { status: ur.statusCode, headers: ur.headers,
-      buf: Buffer.concat(parts), complete: total <= SWR_MAX_BODY }));
-    ur.on('error', (e) => cb(e));
-  });
-  up.on('error', (e) => cb(e));
-  up.setTimeout(300000, () => up.destroy(new Error('swr upstream timeout')));
-  if (spec.body) up.end(spec.body); else up.end();
-}
-
-// One refresh in flight per key, ever: a stale entry that five tabs hit at once must
-// still cost dsh exactly one rebuild.
-function swrRefresh(key, spec) {
-  if (swrInflight.has(key)) return;
-  swrInflight.set(key, []);
-  swrStats.refresh++;
-  swrFetch(spec, (err, r) => {
-    swrInflight.delete(key);
-    if (err || !r || !r.complete || !swrAccept(r.status, r.buf, key.split('|')[0])) { swrStats.fail++; return; }
-    swrStore(key, r.status, r.headers['content-type'], r.buf, spec.headers && spec.headers.cookie);
-  });
-}
-
-function swrGroupOf(key) {
-  const p = SWR_POLICY[key.split('|')[0]];
-  return (p && p.group) || 'live';
-}
-
-function swrClear(reason, groups) {
-  let dropped = 0;
-  for (const k of Array.from(swrCache.keys())) {
-    if (groups && groups.indexOf(swrGroupOf(k)) < 0) continue;
-    swrDrop(k);
-    dropped++;
-  }
-  if (!dropped && groups) return;
-  swrStats.clears++;
-  log('swr cache cleared (' + reason + ')');
-}
-
-// Writes are the only source of staleness we cannot see the end of, so drop the
-// affected families up front: the reply itself is never cached.
-function swrInvalidate(method) {
-  if (!SWR_ENABLED) return;
-  const verb = swrWriteVerb(method);
-  if (!verb) return;
-  if (SWR_WRITE_PLUGIN.test(verb)) return swrClear(method + ' (plugin)', ['plugin', 'live']);
-  return swrClear(method, ['live']);
-}
-
-function swrReport() {
-  const now = Date.now();
-  return {
-    enabled: SWR_ENABLED,
-    entries: swrCache.size,
-    bytes: swrBytes,
-    maxBytes: SWR_MAX_BYTES,
-    stats: swrStats,
-    policy: SWR_POLICY,
-    items: Array.from(swrCache.values()).map((e) => ({
-      key: e.key,
-      ageSec: Math.round((now - e.at) / 1000),
-      idleSec: Math.round((now - (e.lastHit || e.at)) / 1000),
-      size: e.size,
-      memory: swrAccount(e),
-      br: e.br ? e.br.length : 0,
-    })),
-  };
-}
-
-// Keep the registry warm only while somebody is actually using the site: a background
-// pull costs dsh ~2 minutes of CPU, which is silly to spend on an idle instance.
-function swrKeepWarm() {
-  if (!SWR_ENABLED) return;
-  const now = Date.now();
-  for (const e of Array.from(swrCache.values())) {
-    const policy = SWR_POLICY[e.key.split('|')[0]];
-    if (!policy || !policy.disk) continue;
-    if (now - e.at < policy.fresh * 0.8 * SWR_SCALE) continue;
-    if (now - (e.lastHit || e.at) > 20 * 60e3) continue;
-    if (swrInflight.has(e.key)) continue;
-    swrRefresh(e.key, { method: 'GET', path: '/' + e.key.split('|')[0].replace(/^\//, ''),
-      headers: e.cookie ? { cookie: e.cookie } : {} });
-  }
-}
-
 function proxy() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -1184,9 +879,6 @@ function proxy() {
     // 303 to "/", so that single response is the only place to redirect deeper.
     const nextRaw = url.searchParams.get('next');
     const next = nextRaw ? safeRedirect(nextRaw) : '';
-    const apiMethod = url.pathname.indexOf('/api/') === 0 ? url.pathname.slice(5) : '';
-    // Installing / enabling / upgrading a plugin invalidates every cached listing.
-    swrInvalidate(apiMethod || url.pathname);
 
     // The document path rewrites plugin revs in place, so it needs plain text from
     // dsh: ask for identity rather than unwrapping a compressed stream.
@@ -1284,90 +976,6 @@ function proxy() {
     });
     if (body) up.end(body); else req.pipe(up);
     };
-
-    // Cached reads for the plugin market: answer immediately, rebuild in background.
-    const swrBase = !SWR_ENABLED ? '' : (url.pathname.indexOf('/dsh-market/') === 0 && SWR_POLICY[url.pathname]
-      ? url.pathname : (apiMethod && SWR_POLICY[apiMethod] ? apiMethod : ''));
-    if (swrBase) {
-      const policy = SWR_POLICY[swrBase];
-      const now = Date.now();
-      const fresh = policy.fresh * SWR_SCALE;
-      const stale = policy.stale * SWR_SCALE;
-      const handle = (bodyBuf) => {
-        const key = swrBase + '|' + (bodyBuf ? swrHash(bodyBuf)
-          : 'g' + crypto.createHash('sha1').update(req.url).digest('hex'));
-        const spec = { method: req.method, path: req.url, headers: req.headers, body: bodyBuf };
-        let e = swrCache.get(key);
-        if (!e && policy.disk) e = swrDiskLoad(key);
-        if (e) {
-          if (now - e.at <= fresh) { swrStats.hit++; return swrServe(req, res, url, e, 'SWR-HIT', t0); }
-          if (now - e.at <= stale) {
-            swrStats.stale++;
-            swrServe(req, res, url, e, 'SWR-STALE', t0);
-            return swrRefresh(key, spec);
-          }
-          swrDrop(key);
-        }
-        const waiting = swrInflight.get(key);
-        if (waiting) { waiting.push({ req: req, res: res, url: url, t0: t0 }); return; }
-        swrInflight.set(key, []);
-        swrStats.miss++;
-        swrFetch(spec, (err, r) => {
-          const waiters = swrInflight.get(key) || [];
-          swrInflight.delete(key);
-          const cookie = (req.headers && req.headers.cookie) || '';
-          if (err || !r || !r.complete) {
-            swrStats.fail++;
-            if (!res.headersSent && !res.writableEnded) {
-              send(res, 502, 'application/json',
-                JSON.stringify({ ok: false, error: 'cache-fill-failed', detail: String((err && err.message) || 'incomplete') }));
-            }
-          } else {
-            const storable = swrAccept(r.status, r.buf, swrBase);
-            const ent = storable ? swrStore(key, r.status, r.headers['content-type'], r.buf, cookie) : null;
-            if (!res.headersSent && !res.writableEnded) {
-              // The fill asked dsh for identity bytes, so re-send in the client's own
-              // encoding: a 17 MB registry would otherwise crawl the uplink as plain text.
-              const pick = ent ? swrPick(ent, req.headers['accept-encoding']) : null;
-              if (pick) {
-                const hh = {
-                  'content-type': ent.headers['content-type'] || 'application/json',
-                  'content-length': String(pick.body.length),
-                  'x-launcher-cache': 'SWR-MISS',
-                  'cache-control': url.pathname === '/dsh-market/registry' ? 'public, max-age=300' : 'no-store',
-                };
-                if (pick.enc) hh['content-encoding'] = pick.enc;
-                res.writeHead(r.status || 502, hh);
-                res.end(pick.body);
-              } else {
-                const h = {};
-                for (const k of Object.keys(r.headers)) if (HOP_HEADERS.indexOf(k) < 0) h[k] = r.headers[k];
-                delete h['transfer-encoding'];
-                h['content-length'] = String(r.buf.length);
-                h['x-launcher-cache'] = 'SWR-MISS';
-                res.writeHead(r.status || 502, h);
-                res.end(r.buf);
-              }
-            }
-          }
-          for (const w of waiters) {
-            if (!w.res || w.res.headersSent || w.res.writableEnded) continue;
-            const ready = swrCache.get(key);
-            if (ready) { swrStats.hit++; swrServe(w.req, w.res, w.url, ready, 'SWR-HIT', w.t0); }
-            else {
-              swrStats.fail++;
-              send(w.res, 502, 'application/json', JSON.stringify({ ok: false, error: 'cache-fill-failed' }));
-            }
-          }
-        });
-      };
-      if (req.method === 'GET' || req.method === 'HEAD') return handle(null);
-      const parts = [];
-      let total = 0;
-      req.on('data', (d) => { total += d.length; if (total <= 2 * 1024 * 1024) parts.push(d); });
-      req.on('end', () => handle(Buffer.concat(parts)));
-      return;
-    }
 
     const bundleKey = bundleCacheKey(req);
     if (bundleKey) {
@@ -1672,29 +1280,6 @@ const ADMIN_JS = [
   '  }).catch(function(e){ps.textContent="读取失败："+e});',
   '}',
   'document.getElementById("psbtn").addEventListener("click",showPs);',
-  'var sw=document.getElementById("swr");',
-  'function showSwr(){',
-  '  sw.textContent="读取中…";',
-  '  fetch("/__admin/swr",{cache:"no-store"}).then(function(r){return r.json()}).then(function(j){',
-  '    if(!j.enabled){sw.textContent="缓存已关闭（LAUNCH_SWR=0）";return}',
-  '    var s=j.stats,l=[];',
-  '    l.push("内存 "+(j.bytes/1048576).toFixed(1)+"MB / "+(j.maxBytes/1048576).toFixed(0)+"MB    条目 "+j.entries);',
-  '    l.push("命中 "+s.hit+"   过期回旧 "+s.stale+"   冷填 "+s.miss+"   后台刷新 "+s.refresh+"   失败 "+s.fail+"   清空 "+s.clears);',
-  '    l.push("");',
-  '    (j.items||[]).forEach(function(it){',
-  '      l.push("  "+String(it.key).padEnd(46)+"  "+String(Math.round(it.size/1024))+"KB  "+it.ageSec+"s 前  空转 "+it.idleSec+"s");',
-  '    });',
-  '    sw.textContent=l.join(String.fromCharCode(10));',
-  '  }).catch(function(e){sw.textContent="读取失败："+e});',
-  '}',
-  'document.getElementById("swrbtn").addEventListener("click",showSwr);',
-  'document.getElementById("swrclear").addEventListener("click",function(){',
-  '  if(!confirm("清空插件市场缓存？下一次读会重新让 dsh 算一遍。"))return;',
-  '  call("/__admin/swr/clear").then(function(r){',
-  '    if(r.s===200){showSwr()}else{sw.textContent="失败："+(r.j.error||r.s)}',
-  '  }).catch(function(e){sw.textContent="请求失败："+e});',
-  '});',
-  'showSwr();',
   'showPs();',
 ].join(String.fromCharCode(10));
 
@@ -1725,12 +1310,6 @@ function adminPage(base) {
     '<div><button id="psbtn" type="button">刷新</button></div>' +
     '<pre id="ps" style="white-space:pre-wrap;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;' +
     'margin:10px 0 0;opacity:.9"></pre>' +
-    '<h2 style="margin:24px 0 4px;font-size:16px">插件市场缓存</h2>' +
-    '<p class="sub">这些读接口命中后不再让 dsh 现算；过期先回旧值、后台再刷新。安装/启用/升级插件会立刻清空整张表。</p>' +
-    '<div style="display:flex;gap:10px;flex-wrap:wrap"><button id="swrbtn" type="button">刷新统计</button>' +
-    '<button id="swrclear" type="button">清空缓存</button></div>' +
-    '<pre id="swr" style="white-space:pre-wrap;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;' +
-    'margin:10px 0 0;opacity:.9"></pre>' +
     '<script>' + ADMIN_JS + '</script></div>');
 }
 
@@ -1750,9 +1329,6 @@ function adminRoute(req, res, url, base) {
   }
   if (req.method === 'GET' && url.pathname === '/__admin/state') {
     return send(res, 200, 'application/json', JSON.stringify(adminState()));
-  }
-  if (req.method === 'GET' && url.pathname === '/__admin/swr') {
-    return send(res, 200, 'application/json', JSON.stringify(Object.assign({ ok: true }, swrReport())));
   }
   if (req.method === 'GET' && url.pathname === '/__admin/ps') {
     const s1 = procSample();
@@ -1806,11 +1382,6 @@ function adminRoute(req, res, url, base) {
       }
     });
   }
-  if (url.pathname === '/__admin/swr/clear') {
-    swrClear('admin');
-    audit(req, 'admin-swr-clear', 'ok');
-    return send(res, 200, 'application/json', JSON.stringify({ ok: true, entries: swrCache.size }));
-  }
   if (url.pathname === '/__admin/reset') {
     let raw = null;
     try { raw = fs.readFileSync(ROUTES_BAK, 'utf8'); }
@@ -1835,7 +1406,6 @@ function adminState() {
       host: r.host, target: '127.0.0.1:' + r.target.port, auth: r.auth,
       ws: r.ws, timeoutMs: r.timeoutMs, note: r.note,
     })),
-    swr: swrReport(),
   };
 }
 
@@ -1981,6 +1551,95 @@ function ensureKomari() {
   try { komariStart(); } catch (e) { komariLog('init failed: ' + e.message + '\n'); }
 }
 
+// ------------------------------------------------------------- cloudflare tunnel
+// A named tunnel's token IS the credential, so it lives in a file (the env var wins
+// for one-off runs). Two hard rules learned the hard way:
+//   * the container drops outbound UDP, so QUIC flaps every 30-60s: force http2;
+//   * the tunnel must point at THIS process, not dsh, or the gate, the rev pinning
+//     and the 401->/login redirect are all bypassed.
+const CF_BIN = path.join(ROOT, 'cloudflared');
+const CF_LOG = path.join(ROOT, 'cloudflared.log');
+const CF_TOKEN_FILE = path.join(ROOT, '.cf-tunnel-token');
+const CF_URL = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64';
+let cfChild = null;
+let cfRetry = 10 * 1000;
+
+function cfToken() {
+  const t = (process.env.CF_TUNNEL_TOKEN || '').trim();
+  if (t) return t;
+  try { return fs.readFileSync(CF_TOKEN_FILE, 'utf8').trim(); } catch (e) { return ''; }
+}
+
+function cfLog(text) {
+  try { fs.appendFileSync(CF_LOG, '[' + new Date().toISOString() + '] ' + text); } catch (e) {}
+}
+
+function cfDownload(cb) {
+  cfLog('binary missing, downloading cloudflared\n');
+  const tmp = CF_BIN + '.part';
+  const follow = (url, hops) => {
+    if (hops > 6) { cfLog('too many redirects\n'); return cb(false); }
+    https.get(url, { headers: { 'user-agent': 'dsh-launcher' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return follow(res.headers.location, hops + 1);
+      }
+      if (res.statusCode !== 200) { res.resume(); cfLog('download failed: HTTP ' + res.statusCode + '\n'); return cb(false); }
+      const got = fs.createWriteStream(tmp);
+      res.pipe(got);
+      got.on('finish', () => {
+        got.close(() => {
+          try { fs.chmodSync(tmp, 0o755); fs.renameSync(tmp, CF_BIN); } catch (e) { cfLog('install failed: ' + e.message + '\n'); return cb(false); }
+          cfLog('binary installed ' + fs.statSync(CF_BIN).size + ' bytes\n');
+          cb(true);
+        });
+      });
+    }).on('error', (e) => { cfLog('download error: ' + e.message + '\n'); cb(false); });
+  };
+  follow(CF_URL, 0);
+}
+
+function cfStart() {
+  if (cfChild) return;
+  const token = cfToken();
+  if (!token) { cfLog('no token, tunnel disabled\n'); return; }
+  if (!fs.existsSync(CF_BIN)) {
+    return cfDownload((ok) => { if (ok) setTimeout(() => { cfChild = null; cfStart(); }, 1000); else setTimeout(() => { cfChild = null; cfStart(); }, cfRetry); });
+  }
+  let child = null;
+  try {
+    child = spawn(CF_BIN, ['tunnel', '--protocol', 'http2', 'run', '--token', token], {
+      cwd: ROOT,
+      env: Object.assign({}, process.env, { TUNNEL_TRANSPORT_PROTOCOL: 'http2', NO_AUTOUPDATE: 'true' }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    cfLog('spawn failed: ' + e.message + '\n');
+    return setTimeout(() => cfStart(), cfRetry);
+  }
+  cfChild = child;
+  cfLog('tunnel started pid ' + child.pid + ' -> 127.0.0.1:' + OUTER + '\n');
+  child.stdout.on('data', (d) => cfLog(d.toString('utf8')));
+  child.stderr.on('data', (d) => cfLog(d.toString('utf8')));
+  let done = false;
+  const retry = (why) => {
+    if (done) return;
+    done = true;
+    cfChild = null;
+    cfLog('tunnel ' + why + ', retry in ' + Math.round(cfRetry / 1000) + 's\n');
+    const wait = cfRetry;
+    cfRetry = Math.min(cfRetry * 2, 60 * 1000);
+    setTimeout(() => cfStart(), wait);
+  };
+  child.on('exit', (code, sig) => retry('exited ' + code + ' ' + sig));
+  child.on('error', (e) => retry('error: ' + e.message));
+  setTimeout(() => { if (cfChild === child) cfRetry = 10 * 1000; }, 120 * 1000);
+}
+
+function ensureCloudflared() {
+  try { cfStart(); } catch (e) { cfLog('init failed: ' + e.message + '\n'); }
+}
+
 // ------------------------------------------------------------------ dsh child
 let dshChild = null;
 let dshRestarting = false;
@@ -2064,6 +1723,7 @@ function main() {
   ensurePnpm();
   runSetupHook();
   ensureKomari();
+  ensureCloudflared();
   loadRoutes();
 
   if (!fs.existsSync(BIN)) { log('dsh not installed yet'); return serveMissing(); }
@@ -2073,10 +1733,6 @@ function main() {
     process.on(s, () => { if (dshChild) { try { dshChild.kill('SIGTERM'); } catch (e) {} } });
   }
   startDsh();
-  if (SWR_ENABLED) {
-    const warm = setInterval(swrKeepWarm, 60 * 1000);
-    if (warm.unref) warm.unref();
-  }
 
   proxy();
 }
