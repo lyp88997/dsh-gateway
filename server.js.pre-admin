@@ -125,6 +125,85 @@ function safeEq(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
+// Fingerprint of the two login secrets. Every gate cookie carries it, so rotating
+// the password or the TOTP secret invalidates other sessions on their next request
+// instead of leaving twelve hours of stale access behind.
+function credPrint() {
+  return crypto.createHash('sha256').update(String(GATE_PASSWORD) + '|' + String(TOTP_SECRET))
+    .digest('hex').slice(0, 16);
+}
+
+// 20 random bytes -> 32 base32 chars, the shape authenticator apps expect.
+function newTotpSecret() {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const buf = crypto.randomBytes(20);
+  let bits = 0, value = 0, out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) { out += A[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += A[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function otpauthUri(secret) {
+  const label = 'DSH:' + publicHost(PUBLIC_URL);
+  return 'otpauth://totp/' + encodeURIComponent(label) + '?secret=' + secret +
+    '&issuer=' + encodeURIComponent('DSH') + '&algorithm=SHA1&digits=6&period=30';
+}
+
+// Inline SVG straight from qrencode: no image endpoint, no extra runtime dep.
+function qrSvg(text) {
+  try {
+    const r = spawnSync('qrencode', ['-t', 'SVG', '-o', '-', '-m', '2', String(text)],
+      { encoding: 'utf8', timeout: 5000 });
+    if (r.status === 0 && r.stdout) {
+      const s = String(r.stdout);
+      const i = s.indexOf('<svg');
+      return i > 0 ? s.slice(i) : s;
+    }
+  } catch (e) {}
+  return '';
+}
+
+function hasBlank(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 32 || c === 127) return true;
+  }
+  return false;
+}
+
+// Rewrite single keys in .env and leave everything else untouched. Values are
+// written verbatim, so callers must reject anything containing whitespace.
+function writeEnvValues(patch) {
+  const CR = String.fromCharCode(13);
+  const NL = String.fromCharCode(10);
+  try {
+    let text = '';
+    try { text = fs.readFileSync(ENV_FILE, 'utf8'); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const seen = {};
+    const out = text.split(NL).map(function (rawLine) {
+      const line = rawLine.split(CR).join('');
+      const i = line.indexOf('=');
+      if (i < 1) return line;
+      const k = line.slice(0, i).trim();
+      if (!Object.prototype.hasOwnProperty.call(patch, k)) return line;
+      seen[k] = true;
+      return k + '=' + patch[k];
+    });
+    for (const k of Object.keys(patch)) if (!seen[k]) out.push(k + '=' + patch[k]);
+    let body = out.join(NL);
+    while (body.slice(-1) === NL) body = body.slice(0, -1);
+    const tmp = ENV_FILE + '.tmp';
+    fs.writeFileSync(tmp, body + NL, { mode: 0o600 });
+    fs.renameSync(tmp, ENV_FILE);
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+
 function parseCookies(header) {
   const out = {};
   if (!header) return out;
@@ -403,36 +482,31 @@ function authPage(cid, seed, err, redirect, base) {
     (target !== '/' ? '<input type="hidden" name="redirect" value="' + escHtml(target) + '">' : '');
   return shell('安全验证 · DSH · ' + publicHost(base),
     '<div class="card">' + brand(base) +
-    '<h1>安全验证</h1><p class="sub">请输入六位数动态密码和访问密码完成登录</p>' +
+    '<h1>安全验证</h1><p class="sub">请输入访问密码和六位数动态口令完成登录</p>' +
     e +
     '<form method="post" action="/login" id="f">' + hidden +
-    '<label>动态密码</label>' +
+    '<label>账号</label>' +
+    '<input type="text" name="username" id="user" autocomplete="username" autocapitalize="off"' +
+    ' autocorrect="off" spellcheck="false" value="dsh" placeholder="dsh">' +
+    '<label>访问密码</label>' +
+    '<input type="password" name="password" id="pw" autocomplete="current-password" autofocus required>' +
+    '<label>动态口令</label>' +
     '<input type="text" name="code" id="otp" inputmode="numeric" autocomplete="one-time-code"' +
-    ' pattern="[0-9]{6}" maxlength="6" placeholder="123456" autofocus required>' +
-    // The password pane stays hidden until the code is complete, so a password manager
-    // that stored the TOTP secret has exactly one field to fill and cannot put it in
-    // the password box (reported on iOS, 2026-11-24).
-    '<div id="pwbox" hidden><label>访问密码</label>' +
-    '<input type="password" name="password" id="pw" autocomplete="off" required></div>' +
+    ' pattern="[0-9]{6}" maxlength="6" placeholder="123456" required>' +
     '<div class="check busy" id="pow"><div class="box" id="box"></div>' +
     '<span id="powText">正在完成人机验证…</span></div>' +
     '<button type="submit" id="go" disabled>验证并登录</button>' +
     '</form>' +
     '<p class="note">动态密码每 30 秒更新。连续失败 6 次将锁定该 IP 10 分钟。</p>' +
-    '</div>' + revealPasswordScript() + powScript(seed));
+    '</div>' + powScript(seed));
 }
 
-// The password pane is revealed only after a complete six-digit code is typed, so a
-// password manager holding the TOTP secret has one obvious field to fill instead of
-// dropping it into the password box (iOS report, 2026-11-24).
-function revealPasswordScript() {
-  return '<script>(function(){' +
-    'var c=document.getElementById("otp"),b=document.getElementById("pwbox"),p=document.getElementById("pw");' +
-    'if(!c||!b||!p)return;' +
-    'function sync(){var v=c.value.replace(/\s/g,"");var ok=/^[0-9]{6}$/.test(v);' +
-    'if(ok)c.value=v;b.hidden=!ok;if(ok)p.focus()}' +
-    'c.addEventListener("input",sync);c.addEventListener("change",sync);sync()})();</script>';
-}
+// Both fields are visible from the first paint: iOS only offers iCloud Keychain
+// autofill when a password input exists in the initial DOM, and the hidden-pane
+// trick that used to live here is exactly what made Safari refuse to fill
+// anything (report 2026-11-24). The TOTP box is a separate text input tagged
+// one-time-code, so a password manager has no way to drop the code into the
+// password field.
 
 // Inline solver: sha256(seed + ':' + n) must start with N zero bits. Uses
 // crypto.subtle so it works on https without any dependency.
@@ -554,7 +628,7 @@ function bootJson(extra) {
 function bootAllowed(req, url) {
   const key = url.searchParams.get('key');
   if (ADMIN_KEY && key && safeEq(key, ADMIN_KEY)) return true;
-  return !!unsign(parseCookies(req.headers.cookie)[GATE_COOKIE]);
+  return gateGranted(req);
 }
 
 // -------------------------------------------------------------------- servers
@@ -692,7 +766,7 @@ function handleGate(req, res, url) {
 
   if (url.pathname === '/login' && req.method === 'GET') {
     const target = safeRedirect(url.searchParams.get('redirect_uri') || url.searchParams.get('next'));
-    if (unsign(parseCookies(req.headers.cookie)[GATE_COOKIE])) {
+    if (gateGranted(req)) {
       return send(res, 303, 'text/html; charset=utf-8', '', { Location: '/auth/token?r=' + encodeURIComponent(target) });
     }
     const c = newChallenge();
@@ -725,7 +799,7 @@ function handleGate(req, res, url) {
         return send(res, 403, 'text/html; charset=utf-8', authPage(c.id, c.seed, msg, dest, base));
       }
       noteOk(ip);
-      const grant = sign({ exp: Date.now() + 12 * 3600 * 1000, ip });
+      const grant = sign({ exp: Date.now() + 12 * 3600 * 1000, ip, cv: credPrint() });
       log('auth ok from', ip);
       send(res, 303, 'text/html; charset=utf-8', '', {
         Location: '/auth/token?r=' + encodeURIComponent(dest),
@@ -736,7 +810,7 @@ function handleGate(req, res, url) {
 
   if (url.pathname === '/auth/token') {
     const target = safeRedirect(url.searchParams.get('r'));
-    if (!unsign(parseCookies(req.headers.cookie)[GATE_COOKIE])) {
+    if (!gateGranted(req)) {
       return send(res, 303, 'text/html; charset=utf-8', '', {
         Location: '/login?redirect_uri=' + encodeURIComponent(target),
       });
@@ -768,7 +842,7 @@ function serveMissing() {
     ]));
   });
   server.on('error', (e) => { log('listen failed:', e.message); process.exit(1); });
-  server.listen(OUTER, '0.0.0.0', () => {
+  server.listen(OUTER, '::', () => {
     log('dependency missing, serving status page on 0.0.0.0:' + OUTER);
   });
 }
@@ -928,7 +1002,7 @@ function proxy() {
   });
 
   server.on('error', (e) => { log('listen failed:', e.message); process.exit(1); });
-  server.listen(OUTER, '0.0.0.0', () => {
+  server.listen(OUTER, '::', () => {
     log('proxy 0.0.0.0:' + OUTER + ' -> ' + INNER_HOST + ':' + INNER_PORT);
     log('auth page: ' + PUBLIC_URL + '/   token json: /__boot?key=<LAUNCH_ADMIN_KEY>');
   });
@@ -1067,7 +1141,8 @@ function routeFor(req) {
 }
 
 function gateGranted(req) {
-  return !!unsign(parseCookies(req.headers.cookie)[GATE_COOKIE]);
+  const g = unsign(parseCookies(req.headers.cookie)[GATE_COOKIE]);
+  return !!g && String(g.cv || '') === credPrint();
 }
 
 function dshGranted(req) {

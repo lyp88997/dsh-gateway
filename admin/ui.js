@@ -5,13 +5,14 @@
     { id: 'overview', name: '概览' },
     { id: 'routes', name: '路由' },
     { id: 'upgrade', name: '升级' },
-    { id: 'logs', name: '日志' }
+    { id: 'logs', name: '日志' },
+    { id: 'security', name: '安全' }
   ];
   var S = {
     tab: (location.hash || '').replace('#', '') || 'overview',
     state: null, ps: null, versions: null, upg: null,
     logs: { source: 'req', lines: [] },
-    logAuto: true, upgSince: 0, upgLines: [], busy: false, boot: null
+    logAuto: true, upgSince: 0, upgLines: [], busy: false, boot: null, sec: null
   };
 
   function esc(v) {
@@ -108,6 +109,7 @@
     if (S.tab === 'routes') renderRoutes(v);
     else if (S.tab === 'upgrade') renderUpgrade(v);
     else if (S.tab === 'logs') renderLogs(v);
+    else if (S.tab === 'security') renderSecurity(v);
     else renderOverview(v);
   }
 
@@ -387,6 +389,70 @@
     }, true);
   }
 
+
+  // ---------------------------------------------------------------- security
+  // Everything here rides the gate session that is already open, so there is no
+  // second password to remember. The server re-checks the current password and a
+  // fresh TOTP code on every write; this pane only collects them.
+  function renderSecurity(v) {
+    var q = S.sec && S.sec.qr;
+    v.innerHTML =
+      '<div class="card"><h2>登录凭据</h2>' +
+      '<p class="hint">改的是网关自己的访问密码和动态口令，不是 DSH 的。保存后立刻生效，其它已登录的设备会在下一次请求时退出。</p>' +
+      '<div class="row" style="flex-wrap:wrap;gap:12px">' +
+      '<label class="fld" style="min-width:230px"><span>当前访问密码</span>' +
+      '<input type="password" id="curpw" autocomplete="current-password"></label>' +
+      '<label class="fld" style="min-width:170px"><span>当前动态口令</span>' +
+      '<input type="text" id="curcode" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456"></label>' +
+      '</div>' +
+      '<div class="row" style="flex-wrap:wrap;gap:12px;margin-top:12px">' +
+      '<label class="fld" style="min-width:230px"><span>新访问密码（至少 12 位）</span>' +
+      '<input type="password" id="newpw" autocomplete="new-password"></label>' +
+      '<label class="fld" style="min-width:230px"><span>再输一次</span>' +
+      '<input type="password" id="newpw2" autocomplete="new-password"></label>' +
+      '</div>' +
+      '<label class="fld" style="margin-top:12px"><span>同时更换动态口令</span>' +
+      '<input type="checkbox" id="rotate"></label>' +
+      '<div class="row" style="margin-top:14px">' +
+      '<button class="primary" data-act="savecred">保存</button>' +
+      '<span id="smsg" class="hint" style="margin:0"></span></div>' +
+      (q
+        ? '<div style="margin-top:20px"><p class="hint">新的动态口令已经生效。用验证器扫这个码，或者手动输入下面的密钥；旧口令当场作废。</p>' +
+          '<div style="background:#fff;padding:10px;border-radius:8px;display:inline-block;line-height:0">' + q.svg + '</div>' +
+          '<p class="mono" style="word-break:break-all;margin-top:10px">' + esc(q.secret) + '</p></div>'
+        : '') +
+      '</div>';
+  }
+
+  function secSay(msg, bad) {
+    var n = document.getElementById('smsg');
+    if (n) { n.textContent = msg; n.style.color = bad ? 'var(--bad)' : 'var(--dim)'; }
+    else toast(msg, bad ? 'bad' : '');
+  }
+
+  function saveCredentials() {
+    var g = function (id) { var n = document.getElementById(id); return n ? n.value : ''; };
+    var curpw = g('curpw');
+    var curcode = g('curcode').replace(/\s/g, '');
+    var newpw = g('newpw');
+    var newpw2 = g('newpw2');
+    var rot = document.getElementById('rotate');
+    if (newpw.length < 12) return secSay('新密码至少 12 位', true);
+    if (newpw !== newpw2) return secSay('两次输入的新密码不一致', true);
+    secSay('保存中…');
+    postJson('/__admin/credentials', {
+      currentPassword: curpw,
+      currentCode: curcode,
+      newPassword: newpw,
+      rotateTotp: !!(rot && rot.checked)
+    }).then(function (r) {
+      if (r.status !== 200) return secSay('失败：' + (r.body.error || r.status), true);
+      S.sec = { qr: r.body.qrSvg ? { svg: r.body.qrSvg, secret: r.body.secret } : null };
+      render();
+      toast(r.body.totpChanged ? '密码和动态口令都已更换' : '访问密码已更换', 'ok');
+    }).catch(function (err) { secSay('请求失败：' + err, true); });
+  }
+
   function bindActions() {
     document.addEventListener('click', function (e) {
       var t = e.target.closest ? e.target.closest('[data-act]') : null;
@@ -402,6 +468,7 @@
       if (!t) return;
       var act = t.getAttribute('data-act');
       if (act === 'restart') return doRestart();
+      if (act === 'savecred') return saveCredentials();
       if (act === 'refresh') {
         Promise.all([loadState(), loadPs(), boot()]).then(render);
         return;
