@@ -642,6 +642,8 @@ function innerHeaders(src, extra) {
   if (h.referer) h.referer = 'http://' + INNER_AUTH + '/';
   delete h['x-forwarded-host'];
   delete h['x-forwarded-proto'];
+  delete h['x-forwarded-for'];
+  delete h['forwarded'];
   return h;
 }
 
@@ -1623,8 +1625,8 @@ let dshEnv = {};
 function startDsh() {
   if (dshChild || !fs.existsSync(BIN)) return null;
   const childEnv = Object.assign({}, process.env, dshEnv);
-  if (!childEnv.DEEPSEEK_API_KEY) log('warning: DEEPSEEK_API_KEY is empty (create /home/container/.env)');
-  const child = spawn(process.execPath, [BIN, 'web', '--port', String(INNER_PORT)], {
+  if (!childEnv.DEEPSEEK_API_KEY) log('warning: DEEPSEEK_API_KEY is empty (create ' + ENV_FILE + ')');
+  const child = spawn(process.execPath, [BIN, 'web', '--no-open', '--host', INNER_HOST, '--port', String(INNER_PORT)], {
     cwd: ROOT, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'],
   });
   dshChild = child;

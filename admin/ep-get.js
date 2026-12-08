@@ -1,11 +1,12 @@
   if (req.method === 'GET' && url.pathname === '/__admin/versions') {
-    return fetchVersions((err, doc) => {
+    const doRefresh = url.searchParams.get('refresh') === '1';
+    return fetchVersions(doRefresh, (err, doc) => {
       if (err) return send(res, 502, 'application/json', JSON.stringify({ ok: false, error: err.message }));
       send(res, 200, 'application/json', JSON.stringify(Object.assign({ ok: true }, doc)));
     });
   }
   if (req.method === 'GET' && url.pathname === '/__admin/upgrade/status') {
-    return send(res, 200, 'application/json', JSON.stringify(upgradeStatus(url.searchParams.get('since'))));
+    return send(res, 200, 'application/json', JSON.stringify(upgradeStatus(url.searchParams.get('since'), url.searchParams.get('history') === '1')));
   }
   if (req.method === 'GET' && url.pathname === '/__admin/logs') {
     const files = { req: REQ_LOG, dsh: DSH_LOG, upgrade: UPGRADE_LOG };
